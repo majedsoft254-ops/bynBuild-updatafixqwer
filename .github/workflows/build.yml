@@ -1,0 +1,109 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.27.4'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Generate Android platform
+        run: flutter create --platforms=android .
+      - name: Update Android Gradle tooling
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          settings = Path('android/settings.gradle')
+          if settings.exists():
+              s = settings.read_text()
+              s, count = re.subn(
+                  r"(id\s+['\"]com\.android\.application['\"]\s+version\s+['\"])[^'\"]+",
+                  r"\g<1>8.6.1", s, count=1
+              )
+              settings.write_text(s)
+          else:
+              build = Path('android/build.gradle')
+              if build.exists():
+                  s = build.read_text()
+                  s = re.sub(r"com\.android\.tools\.build:gradle:[0-9.]+",
+                             "com.android.tools.build:gradle:8.6.1", s)
+                  build.write_text(s)
+
+          wrapper = Path('android/gradle/wrapper/gradle-wrapper.properties')
+          if wrapper.exists():
+              s = wrapper.read_text()
+              s = re.sub(r'gradle-[0-9.]+-(?:all|bin)\.zip',
+                         'gradle-8.7-all.zip', s)
+              wrapper.write_text(s)
+
+          print('Android Gradle Plugin set to 8.6.1 and Gradle wrapper to 8.7.')
+          PY
+      - name: Apply Android internet permission and app settings
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          manifest = Path('android/app/src/main/AndroidManifest.xml')
+          android_ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', android_ns)
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+
+          permission_name = 'android.permission.INTERNET'
+          permission_tag = 'uses-permission'
+          if not any(
+              node.tag == permission_tag and node.get(f'{{{android_ns}}}name') == permission_name
+              for node in root
+          ):
+              permission = ET.Element(permission_tag)
+              permission.set(f'{{{android_ns}}}name', permission_name)
+              root.insert(0, permission)
+
+          application = root.find('application')
+          if application is None:
+              raise SystemExit('AndroidManifest.xml is missing the application element')
+          application.set(f'{{{android_ns}}}label', 'القرآن الكريم - ماجد برهوت')
+          application.set(f'{{{android_ns}}}usesCleartextTraffic', 'false')
+
+          tree.write(manifest, encoding='utf-8', xml_declaration=True)
+          ET.parse(manifest)  # Validate the resulting XML before Gradle runs.
+          print('AndroidManifest.xml updated and validated successfully.')
+          PY
+          rm -rf test
+      - name: Get packages
+        run: flutter pub get
+      - name: Generate launcher icons
+        run: dart run flutter_launcher_icons
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+      - name: Build release APK
+        run: flutter build apk --release
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: quran-majed-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
